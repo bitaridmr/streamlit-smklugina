@@ -15,13 +15,17 @@ WARNA = {
     "Kompeten": "#2ca02c",
     "Sangat Kompeten": "#1f77b4",
 }
-BUCKET_NORM = {"91-100", "75-90", "61-74", "<60", "<61"}
+BUCKET_NORM = {"91-100", "80-90", "75-90", "61-79", "61-74", "<60", "<61"}
 
 
-def konversi(nilai: float) -> str:
+def kkm_tahun(tahun: int) -> int:
+    return 80 if tahun >= 2026 else 75
+
+
+def konversi(nilai: float, tahun: int = 2024) -> str:
     if nilai >= 91:
         return "Sangat Kompeten"
-    if nilai >= 75:
+    if nilai >= kkm_tahun(tahun):
         return "Kompeten"
     if nilai >= 61:
         return "Cukup Kompeten"
@@ -73,11 +77,15 @@ def ekstrak_tahun(seri):
     return pd.to_numeric(seri.astype(str).str.extract(POLA_TAHUN)[0], errors="coerce")
 
 
-def susun_data(df, nama_file, tahun_src, tahun_manual, mode, col_nilai, col_bucket, col_nama, col_paket):
+def susun_data(df, nama_file, tahun_src, tahun_manual, mode, col_nilai, col_bucket, col_nama, col_paket, col_lisan=None):
     if mode == "Satu kolom nilai":
         nilai = ke_angka(df[col_nilai])
     else:
         nilai = df[col_bucket].apply(ke_angka).max(axis=1) if col_bucket else pd.Series(np.nan, index=df.index)
+    if col_lisan:
+        lisan = ke_angka(df[col_lisan])
+        lisan = lisan.where(lisan.between(0, 100), np.nan)
+        nilai = np.where(lisan.notna(), (nilai + lisan) / 2.0, nilai)
     tahun = tahun_manual if tahun_src == "Isi manual" else ekstrak_tahun(df[tahun_src])
     return pd.DataFrame(
         {
@@ -96,8 +104,13 @@ def data_contoh() -> pd.DataFrame:
     rows = []
     for tahun, mu in {2022: 70, 2024: 76, 2026: 80}.items():
         for i, v in enumerate(np.clip(rng.normal(mu, 11, 200), 30, 100)):
-            rows.append({"tahun": tahun, "nama": f"Siswa {tahun}-{i}", "nilai": round(v, 1),
-                         "paket": f"Paket {i % 3 + 1}", "sumber": "contoh"})
+            rows.append({
+                "tahun": tahun,
+                "nama": f"Siswa {tahun}-{i}",
+                "nilai": round(v, 1),
+                "paket": f"Paket {i % 3 + 1}",
+                "sumber": "contoh",
+            })
     return pd.DataFrame(rows)
 
 
@@ -148,8 +161,18 @@ with st.sidebar:
             # --- opsional ---
             col_nama = cari_kolom(cols, "nama")
             col_paket = cari_kolom(cols, "paket")
+            d_lisan = cari_kolom(cols, "pengetahuan") or cari_kolom(cols, "lisan")
+            opsi_lisan = ["(Tidak ada)"] + cols
+            pilih_lisan = st.selectbox(
+                "Gabung kolom Pengetahuan / Lisan (opsional)",
+                opsi_lisan,
+                index=opsi_lisan.index(d_lisan) if d_lisan else 0,
+                key=f"lisan_{k}",
+                help="Biarkan '(Tidak ada)' jika nilai di file sudah disatukan dengan praktik coding. Pilih kolom jika ingin dirata-ratakan.",
+            )
+            col_lisan = None if pilih_lisan == "(Tidak ada)" else pilih_lisan
 
-            hasil = susun_data(raw, f.name, src, tahun_manual, mode, col_nilai, col_bucket, col_nama, col_paket)
+            hasil = susun_data(raw, f.name, src, tahun_manual, mode, col_nilai, col_bucket, col_nama, col_paket, col_lisan)
             valid = (hasil["nilai"].between(0, 100) & hasil["tahun"].notna()).sum()
             if valid == 0:
                 st.error(f"0 nilai valid dari {len(raw)} baris. Cek sumber tahun, kolom nilai, atau baris header.")
@@ -171,7 +194,12 @@ if df.empty:
     st.stop()
 df["tahun"] = df["tahun"].astype(int)
 df["tahun_str"] = df["tahun"].astype(str)
-df["kesimpulan"] = pd.Categorical(df["nilai"].apply(konversi), categories=KATEGORI, ordered=True)
+df["kesimpulan"] = pd.Categorical(
+    [konversi(v, t) for v, t in zip(df["nilai"], df["tahun"])],
+    categories=KATEGORI,
+    ordered=True,
+)
+df["lulus_kompeten"] = df["kesimpulan"].isin(["Kompeten", "Sangat Kompeten"])
 
 # ---------- Filter ----------
 with st.sidebar:
@@ -193,7 +221,7 @@ ringkas = (
         median=("nilai", "median"),
         minimum=("nilai", "min"),
         maksimum=("nilai", "max"),
-        pct_kompeten=("nilai", lambda s: (s >= 75).mean() * 100),
+        pct_kompeten=("lulus_kompeten", lambda s: s.mean() * 100),
         pct_belum=("nilai", lambda s: (s < 61).mean() * 100),
     )
     .reset_index()
@@ -205,9 +233,11 @@ baris = [ringkas.iloc[i:i + 5] for i in range(0, len(ringkas), 5)]
 for chunk in baris:
     kc = st.columns(5)
     for c, (_, r) in zip(kc, chunk.iterrows()):
+        th_int = int(r["tahun"])
+        kkm = kkm_tahun(th_int)
         delta = None if prev is None else f"{r['rata2'] - prev:+.1f} vs sebelumnya"
-        c.metric(f"Rata-rata {int(r['tahun'])}", f"{r['rata2']:.1f}", delta)
-        c.caption(f"{int(r['jumlah'])} siswa | {r['pct_kompeten']:.0f}% Kompeten ke atas")
+        c.metric(f"Rata-rata {th_int}", f"{r['rata2']:.1f}", delta)
+        c.caption(f"{int(r['jumlah'])} siswa | {r['pct_kompeten']:.0f}% Kompeten (≥{kkm})")
         prev = r["rata2"]
 
 tab1, tab2, tab3, tab4 = st.tabs(["Tren", "Distribusi nilai", "Paket soal", "Data"])
@@ -223,7 +253,7 @@ with tab1:
         fig = px.line(long, x="tahun", y="nilai", color="metrik", markers=True,
                       category_orders={"tahun": urut_tahun})
         fig.update_yaxes(range=[0, 100])
-        for batas in (61, 75, 91):
+        for batas in (61, 75, 80, 91):
             fig.add_hline(y=batas, line_dash="dot", line_color="grey", opacity=0.5)
         st.plotly_chart(fig, use_container_width=True)
 
@@ -255,7 +285,7 @@ with tab2:
         fig = px.box(df, x="tahun_str", y="nilai", color="tahun_str", points="outliers",
                      category_orders={"tahun_str": urut_tahun})
         fig.update_layout(showlegend=False, xaxis_title="tahun")
-        for batas in (61, 75, 91):
+        for batas in (61, 75, 80, 91):
             fig.add_hline(y=batas, line_dash="dot", line_color="grey", opacity=0.5)
         st.plotly_chart(fig, use_container_width=True)
     with c2:
@@ -263,7 +293,7 @@ with tab2:
         fig = px.histogram(df, x="nilai", color="tahun_str", barmode="overlay", nbins=30, opacity=0.6,
                            category_orders={"tahun_str": urut_tahun})
         fig.update_layout(legend_title="Tahun")
-        for batas in (61, 75, 91):
+        for batas in (61, 75, 80, 91):
             fig.add_vline(x=batas, line_dash="dot", line_color="grey")
         st.plotly_chart(fig, use_container_width=True)
 
@@ -296,6 +326,15 @@ with tab3:
 
 # ---------- Tab 4: Data ----------
 with tab4:
+    st.markdown("**Rubrik Penilaian Kompetensi UKK (Praktik Coding + Aspek Pengetahuan/Lisan)**")
+    rubrik_df = pd.DataFrame([
+        {"Predikat": "Sangat Kompeten", "Tahun < 2026": "91 – 100", "Tahun ≥ 2026/2027": "91 – 100"},
+        {"Predikat": "Kompeten", "Tahun < 2026": "75 – 90", "Tahun ≥ 2026/2027": "80 – 90 (KKM ≥ 80)"},
+        {"Predikat": "Cukup Kompeten", "Tahun < 2026": "61 – 74", "Tahun ≥ 2026/2027": "61 – 79"},
+        {"Predikat": "Belum Kompeten", "Tahun < 2026": "< 61", "Tahun ≥ 2026/2027": "< 61"},
+    ])
+    st.dataframe(rubrik_df, use_container_width=True, hide_index=True)
+
     st.markdown("**Tabel ringkasan per tahun**")
     tampil = ringkas.rename(columns={
         "tahun": "Tahun", "jumlah": "Jumlah siswa", "rata2": "Rata-rata", "median": "Median",
@@ -306,4 +345,4 @@ with tab4:
     st.download_button("Download ringkasan (CSV)", tampil.to_csv(index=False).encode("utf-8"),
                        "ringkasan_tren.csv", "text/csv")
     st.markdown("**Data siswa gabungan (setelah filter)**")
-    st.dataframe(df.drop(columns=["tahun_str"]), use_container_width=True)
+    st.dataframe(df.drop(columns=["tahun_str", "lulus_kompeten"]), use_container_width=True)
